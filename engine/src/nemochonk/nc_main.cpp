@@ -128,6 +128,7 @@ void print_usage() {
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+        "  --pcie-frac F|auto     Share of cold host-RAM experts streamed over PCIe to the GPU (0..1, default 1 = all; auto = by chunk size); opens cold staging by itself on a slow link\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --conversation-cache-mib N  Park conversations' K/V rows in host RAM up to N MiB, so a conversation whose\n"
@@ -146,6 +147,7 @@ void print_usage() {
         "  --kv bf16|q8_0|q5_0|q4_0  DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
+        "  --expert-profile-save-every-min N  Write the expert profile every N minutes while serving (default: 0 = only on unload)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
         "  --temp F               Sampling temperature (default: 0.0 greedy; recommended: 1.0)\n"
@@ -166,6 +168,10 @@ void print_usage() {
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
+        "  --ngram-cache P|auto|off  Persistent n-gram draft table learned from every request (default: off)\n"
+        "  --ngram-max-t N        Max draft tokens from the n-gram table (default: 5)\n"
+        "  --ngram-mib N          Size of the n-gram table in MiB (default: 128)\n"
+        "  --ngram-min-count K    Only propose n-gram entries seen at least K times (default: 1)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -525,7 +531,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 bool all_hashed = true;
                 for (const auto& e : enc_imgs) all_hashed = all_hashed && e.hashed;
                 // MTP and lookup drafting read the recorded ids as tokens; they keep the old path.
-                const bool use_vids = all_hashed && !eng.placement().mtp_loaded && opts.lookup_min_match <= 0;
+                const bool use_vids = all_hashed && !eng.placement().mtp_loaded && opts.lookup_min_match <= 0 && opts.ngram_cache.empty();
                 if (use_vids) {
                     // The whole prompt as ids (text tokens, content ids for each picture), prefilled like a text
                     // prompt: the prefix is reused through pictures, with a checkpoint at the last turn boundary.
@@ -828,7 +834,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if ((pl.mtp_loaded || opts.lookup_min_match > 0) &&
+                if ((pl.mtp_loaded || opts.lookup_min_match > 0 || !opts.ngram_cache.empty()) &&
                     (temp <= 0.0f || opts.mtp_sample)) {
                     const int step_max_drafts = hold.on
                         ? nc_serve_max_drafts(gen_cnt, strata::core::slot_cap(max_new, hold))
@@ -964,6 +970,7 @@ int main(int argc, char** argv) {
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--pcie-frac") { const std::string v = nx(); if (v == "auto") opts.pcie_frac = -1.0; else { double f = std::atof(v.c_str()); opts.pcie_frac = f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f); } }
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::max(0, std::atoi(nx().c_str()));
@@ -992,6 +999,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
+        else if (a == "--expert-profile-save-every-min") opts.eprof_save_every_min = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
@@ -1010,6 +1018,10 @@ int main(int argc, char** argv) {
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
+        else if (a == "--ngram-cache") opts.ngram_cache = nx();
+        else if (a == "--ngram-max-t") opts.ngram_max_t = std::clamp(std::atoi(nx().c_str()), 1, 5);
+        else if (a == "--ngram-mib") opts.ngram_mib = std::max(8, std::atoi(nx().c_str()));
+        else if (a == "--ngram-min-count") opts.ngram_min_count = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
@@ -1208,7 +1220,7 @@ int main(int argc, char** argv) {
                 int generated = 0;
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (opts.load_mtp || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0) {
+                    if (opts.load_mtp || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0 || !opts.ngram_cache.empty()) {
                         std::vector<int> step_toks;
                         if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                             std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
@@ -1235,6 +1247,7 @@ int main(int argc, char** argv) {
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
                 const char* mode_lbl = !opts.dflash2_dir.empty() ? "DFlash2"
+                                     : !opts.ngram_cache.empty() ? (opts.load_mtp ? "MTP+Ngram" : "Ngram")
                                      : (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
                                      : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"));
                 std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
@@ -1363,7 +1376,7 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if ((opts.load_mtp || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+        if ((opts.load_mtp || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0 || !opts.ngram_cache.empty()) && (temp <= 0.0f || opts.mtp_sample)) {
             std::vector<int> step_toks;
             const bool step_ok = temp <= 0.0f
                 ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)

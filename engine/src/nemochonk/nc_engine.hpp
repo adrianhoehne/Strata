@@ -31,6 +31,12 @@ struct NcEngineOpts {
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
+    double pcie_frac = 1.0;             // --pcie-frac F|auto: share of cold experts streamed over PCIe (0..1, -1 = auto by chunk size)
+    std::string ngram_cache;            // --ngram-cache PATH|auto|off: persistent n-gram draft table (learns across requests)
+    int ngram_max_t = 5;                // --ngram-max-t N: max draft tokens from the table (1..5)
+    int ngram_mib = 128;                // --ngram-mib N: table size in MiB (4-way sets, 24 B a slot)
+    int ngram_min_count = 1;            // --ngram-min-count K: only propose entries with count >= K
+    int eprof_save_every_min = 0;       // --expert-profile-save-every-min N: write the expert profile every N minutes (0 = only on unload)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     int conv_cache_mib = 0;             // --conversation-cache-mib: host-RAM copy of prefix checkpoints' DSA KV rows (0 = off)
     int conv_cache_min_tokens = 0;      // --conversation-cache-min-tokens: do not park conversations shorter than this
@@ -322,6 +328,7 @@ public:
 
     bool load(const NcEngineOpts& opts, std::string& err);
     void unload();
+    void flush_eprof();   // merge profile_hits into the .eprof file (used on unload and --expert-profile-save-every-min)
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();

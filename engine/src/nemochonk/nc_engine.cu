@@ -7,6 +7,7 @@
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "nc_ngram_cache.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -808,6 +809,8 @@ struct NcEngine::Impl {
     NcMmprojEncoder mmproj;
     bool is_gguf = false;
     bool is_strata = false;
+    double pcie_frac = 1.0;   // --pcie-frac: share of cold experts streamed over PCIe (needs cold staging on)
+    double pcie_frac_now = -1.0;   // effective share for this request (adaptive: set in forward_input_impl)
     int  mix_chunk = 0;   // STRATA_NC_MIX_CHUNK: prefill sub-chunk for mixer / dense FFN / shared expert (0 = whole chunk)
     bool has_mtp_gguf = false;
     bool has_mtp_strata = false;
@@ -1567,6 +1570,10 @@ struct NcEngine::Impl {
                      P, P - r0, ms, ram_convs.size(), ram_total_bytes(), (unsigned long long)ram_evictions);
     }
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
+    std::unique_ptr<NcNgramCache> ngram;   // --ngram-cache: persistent n-gram draft table
+    size_t ngram_cursor = 0;                // tokens of active_tokens_ already learned
+    size_t ngram_unsaved = 0;               // learned tokens since the last table save
+    std::string ngram_path;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
     int mtp_eff_depth = 3;
@@ -4289,6 +4296,43 @@ struct NcEngine::Impl {
                     }
                 }
             }
+            const double frac_sel = (pcie_frac_now >= 0.0) ? pcie_frac_now : pcie_frac;
+            if (use_pcie_cold && frac_sel < 0.9999 && !plan.cold_pcie.empty()) {
+                // --pcie-frac: a share of the cold experts goes over PCIe to the GPU, the rest stays on the CPU
+                // pool; both run at the same time (Flash-Next prompt-path split). The GPU takes the experts with
+                // the most tokens: staging costs bytes per expert, the CPU costs time per token.
+                size_t n_gpu = (size_t)(frac_sel * (double)plan.cold_pcie.size() + 0.5);
+                if (frac_sel > 0.0 && n_gpu == 0 && !plan.cold_pcie.empty()) n_gpu = 1;
+                std::stable_sort(plan.cold_pcie.begin(), plan.cold_pcie.end(),
+                                 [](const std::pair<int, std::vector<std::pair<int32_t, float>>>& a,
+                                    const std::pair<int, std::vector<std::pair<int32_t, float>>>& b) {
+                                     return a.second.size() > b.second.size();
+                                 });
+                for (size_t i = n_gpu; i < plan.cold_pcie.size(); ++i) {
+                    const int e = plan.cold_pcie[i].first;
+                    const auto& cbl = plan.cold_pcie[i].second;
+                    const size_t cpu_group_step =
+                        (m.slices[(size_t)e].fmt == ExpertFmt::KQUANT && nc_cpu_has_avx512()) ? (size_t)NC_KQUANT_MAX_GROUP : 8u;
+                    for (size_t j = 0; j < cbl.size(); j += cpu_group_step) {
+                        int c = (int)std::min<size_t>(cpu_group_step, cbl.size() - j);
+                        CpuExpertGroup cg;
+                        cg.fmt       = m.slices[(size_t)e].fmt;
+                        cg.w1_qtype  = m.w1_qtype;
+                        cg.w2_qtype  = m.w2_qtype;
+                        cg.w1_packed = m.host_w1_p(e);
+                        cg.w1_scale  = m.host_w1_s(e);
+                        cg.w2_packed = m.host_w2_p(e);
+                        cg.w2_scale  = m.host_w2_s(e);
+                        cg.count     = c;
+                        for (int k2 = 0; k2 < c; ++k2) {
+                            cg.token_idx[k2] = cbl[j + k2].first;
+                            cg.weight[k2]    = cbl[j + k2].second;
+                        }
+                        plan.cpu_groups.push_back(cg);
+                    }
+                }
+                plan.cold_pcie.resize(n_gpu);
+            }
             plan.n_gpu_tasks = tok_off;
             plan.n_gpu_groups = grp_cnt;
             plan.n_peer_tasks = p_tok_off;
@@ -4998,26 +5042,39 @@ struct NcEngine::Impl {
 NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
 NcEngine::~NcEngine() { unload(); }
 
+void NcEngine::flush_eprof() {
+    if (!impl_ || impl_->eprof_path.empty() || cfg_.num_moe_layers <= 0 || cfg_.num_experts <= 0) return;
+    std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
+    Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+    bool any_new = false;
+    uint64_t total_new = 0;
+    int moe_idx = 0;
+    for (auto& bw : impl_->blocks) {
+        if (bw.spec.ffn != FfnKind::MOE) continue;
+        if (moe_idx < cfg_.num_moe_layers && bw.moe.profile_hits.size() == (size_t)cfg_.num_experts) {
+            for (int e = 0; e < cfg_.num_experts; ++e) {
+                const uint64_t h = bw.moe.profile_hits[(size_t)e];
+                if (h > 0) { any_new = true; total_new += h; bw.moe.profile_hits[(size_t)e] = 0; }
+                uint64_t& dst = merged[(size_t)moe_idx * cfg_.num_experts + e];
+                dst = (dst * 7u) / 8u + h;
+            }
+        }
+        moe_idx++;
+    }
+    if (any_new) {
+        Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+        std::fprintf(stderr, "[nc] expert profile: saved %llu new hits -> %s\n",
+                     (unsigned long long)total_new, impl_->eprof_path.c_str());
+    }
+}
+
 void NcEngine::unload() {
     if (!impl_) return;
-    if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
-        std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
-        Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
-        bool any_new = false;
-        int moe_idx = 0;
-        for (const auto& bw : impl_->blocks) {
-            if (bw.spec.ffn != FfnKind::MOE) continue;
-            if (moe_idx < cfg_.num_moe_layers && bw.moe.profile_hits.size() == (size_t)cfg_.num_experts) {
-                for (int e = 0; e < cfg_.num_experts; ++e) {
-                    const uint64_t h = bw.moe.profile_hits[(size_t)e];
-                    if (h > 0) any_new = true;
-                    uint64_t& dst = merged[(size_t)moe_idx * cfg_.num_experts + e];
-                    dst = (dst * 7u) / 8u + h;
-                }
-            }
-            moe_idx++;
-        }
-        if (any_new) Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+    flush_eprof();
+    if (impl_->ngram) {
+        const bool saved = impl_->ngram->save(impl_->ngram_path);
+        std::fprintf(stderr, "[nc] ngram cache: %s %zu entries -> %s\n",
+                     saved ? "saved" : "save FAILED", impl_->ngram->entries(), impl_->ngram_path.c_str());
     }
     impl_->eprof_path.clear();
     impl_->eprof_counts.clear();
@@ -5133,6 +5190,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
         impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
+        impl_->pcie_frac = opts.pcie_frac;
 #if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
         if (impl_->seg_graphs_on) {
             std::fprintf(stderr, "[nc] --cuda-graph requires ROCm 6.2+ (hipEventRecordExternal); disabled on this HIP build\n");
@@ -5464,7 +5522,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             for (const auto& kv : impl_->st.tensors) dense_bytes += (size_t)kv.second.nbytes;
         }
         const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts.kv_type);
-        const size_t kv_est = (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
+        // --elastic maps only kv_init tokens at start and grows on demand (borrowing from the expert cache),
+        // so the auto chunk prices the mapped start, not the whole context.
+        const size_t kv_tok = (opts.elastic && opts.kv_init_tokens > 0 && (size_t)opts.kv_init_tokens < (size_t)opts.max_ctx)
+                              ? (size_t)opts.kv_init_tokens : (size_t)opts.max_ctx;
+        const size_t kv_est = kv_tok * (size_t)cfg_.num_dsa_layers *
                               (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
         const size_t need_b = dense_bytes + kv_est;
         size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
@@ -5486,8 +5548,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         // buffers (T*K*I) spill LLC above ~512 tokens while costing scarce VRAM expert slots (512 beats 1024/2048
         // by 5-10% on RTX 3080 Ti). On 24 GB+ / multi-GPU rigs (allow_1024), PCIe cold-expert GPU prefill and
         // 90%+ VRAM hit rates amortize best at 1024 (keeps +15..20% pp4K advantage over 512 on RTX 3090).
+        if (opts.pcie_frac < 0.9999 && headroom >= (1536ULL << 20) && Tmax < 2048) Tmax = 2048;
         if (expert_bytes > 0 && !experts_fit_vram) {
-            const int off_cap = allow_1024 ? 1024 : 512;
+            const int off_cap = (opts.pcie_frac < 0.9999) ? 2048 : (allow_1024 ? 1024 : 512);
             if (Tmax > off_cap) Tmax = off_cap;
         }
         if (!opts.quiet) {
@@ -6063,7 +6126,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
                     const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
-                    if (gbps >= 36.0) {
+                    if (opts.pcie_frac < 0.9999 && gbps >= 1.0 && Tmax >= 256) {
+                        // A share (--pcie-frac F|auto) works on a slow link: the CPU keeps the larger part
+                        // and the GPU takes a slice while it streams, so the gate opens from ~1 GB/s on.
+                        enable_cold_stage = true;
+                        cold_min_t = 256;
+                    } else if (gbps >= 36.0) {
                         enable_cold_stage = true;
                         cold_min_t = 32;
                     } else if (impl_->is_strata && gbps >= 20.0 && Tmax >= 256) {
@@ -6461,6 +6529,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->suffix_drafter->configure_from_env();
         impl_->suffix_synced_len = 0;
     }
+    if (!opts.ngram_cache.empty() && opts.ngram_cache != "off" && opts.ngram_cache != "0") {
+        impl_->ngram_path = (opts.ngram_cache == "auto") ? (opts.model_dir + ".ngram") : opts.ngram_cache;
+        impl_->ngram = std::make_unique<NcNgramCache>();
+        impl_->ngram->init(opts.ngram_mib);
+        const size_t n = impl_->ngram->load(impl_->ngram_path);
+        impl_->ngram_cursor = 0;
+        std::fprintf(stderr, "[nc] ngram cache: %s, %zu entries -> %s\n",
+                     n ? "loaded" : "new", n, impl_->ngram_path.c_str());
+    }
     if (!opts.mmproj_path.empty()) {
         if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
         impl_->mmproj.set_keep_weights(opts.mmproj_keep_weights);
@@ -6527,6 +6604,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 void NcEngine::reset_state() {
     cur_pos_ = 0;
     active_tokens_.clear();
+    impl_->ngram_cursor = 0;
     if (impl_->suffix_drafter) {
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
@@ -6712,6 +6790,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     cur_pos_ = best->pos;
     if (impl_->mtp.loaded) impl_->mtp.pos = best->mtp_pos;
     active_tokens_ = best->tokens;
+    impl_->ngram_cursor = active_tokens_.size();
     if (impl_->suffix_drafter) {
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
@@ -6865,6 +6944,20 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         return false;
     }
 
+    // --pcie-frac auto: the share follows the effective prefill chunk. A bigger chunk amortises the same
+    // staging bytes over more tokens, so it pays a larger GPU share (measured 2026-12-19: 0.25 at 512,
+    // 0.35 at 2048, 0.50 at 4096).
+    if (opts_.pcie_frac < 0.0) {
+        const int eff_chunk = (T < opts_.max_chunk) ? T : opts_.max_chunk;
+        double f;
+        if (eff_chunk <= 512)       f = 0.25;
+        else if (eff_chunk <= 1024) f = 0.30;
+        else if (eff_chunk <= 2048) f = 0.35;
+        else                        f = 0.50;
+        impl_->pcie_frac_now = f;
+    } else {
+        impl_->pcie_frac_now = opts_.pcie_frac;
+    }
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     int done = 0;
     while (done < T) {
@@ -7241,11 +7334,38 @@ bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                              std::vector<int>& out_tokens, std::string& err, int max_drafts) {
     out_tokens.clear();
+    if (opts_.eprof_save_every_min > 0) {
+        static std::chrono::steady_clock::time_point last_eprof = std::chrono::steady_clock::now();
+        const auto now_eprof = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now_eprof - last_eprof).count() >= 60.0 * opts_.eprof_save_every_min) {
+            last_eprof = now_eprof;
+            flush_eprof();
+        }
+    }
+    if (impl_->ngram) {
+        if (impl_->ngram_cursor > active_tokens_.size()) impl_->ngram_cursor = 0;
+        if (active_tokens_.size() > impl_->ngram_cursor) {
+            impl_->ngram->learn_stream(active_tokens_.data(), impl_->ngram_cursor, active_tokens_.size());
+            impl_->ngram_unsaved += active_tokens_.size() - impl_->ngram_cursor;
+            impl_->ngram_cursor = active_tokens_.size();
+        }
+        static std::chrono::steady_clock::time_point last_ngram_save = std::chrono::steady_clock::now();
+        const auto now_ng = std::chrono::steady_clock::now();
+        if (impl_->ngram_unsaved >= 16384 || std::chrono::duration<double>(now_ng - last_ngram_save).count() >= 300.0) {
+            if (impl_->ngram_unsaved > 0) {
+                last_ngram_save = now_ng;
+                impl_->ngram_unsaved = 0;
+                const bool saved = impl_->ngram->save(impl_->ngram_path);
+                std::fprintf(stderr, "[nc] ngram cache: %s %zu entries -> %s\n",
+                             saved ? "saved" : "save FAILED", impl_->ngram->entries(), impl_->ngram_path.c_str());
+            }
+        }
+    }
     const int draft_cap = (max_drafts >= 0) ? std::min(5, max_drafts) : 5;
     const int hard_cap = std::min(draft_cap, std::max(0, opts_.max_ctx - cur_pos_ - 1)); // history holds up to 1 + 5 = 6 positions
     depth = std::min(depth, hard_cap);
     const int lookup_cap = std::min(hard_cap, nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk));
-    const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 && lookup_cap >= 1);
+    const bool have_lookup = (((impl_->suffix_drafter && opts_.lookup_min_match > 0)) || impl_->ngram != nullptr) && lookup_cap >= 1;
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
     int req_depth = depth;
     // A rejected draft is rolled back from the recorded GDP history, and that history outlives a reset.
@@ -7287,11 +7407,23 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     std::vector<int> draft_ids;
     bool used_lookup = false;
     if (have_lookup) {
-        impl_->sync_suffix_and_append(active_tokens_, last_token);
         const int max_l = std::clamp(lookup_cap, 1, 5);
-        int32_t lbuf[5] = {};
-        const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
         const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
+        int32_t lbuf[5] = {};
+        int ln = 0;
+        if (impl_->suffix_drafter && opts_.lookup_min_match > 0) {
+            impl_->sync_suffix_and_append(active_tokens_, last_token);
+            ln = impl_->suffix_drafter->propose(max_l, lbuf);
+        }
+        if (impl_->ngram && ln < max_l && (int)active_tokens_.size() >= NcNgramCache::kOrder - 1) {
+            int32_t ctx[8]; int nc = 0;
+            for (int i = NcNgramCache::kOrder - 1; i >= 1; --i)
+                ctx[nc++] = active_tokens_[active_tokens_.size() - (size_t)i];
+            ctx[nc++] = last_token;
+            int32_t nb[5] = {};
+            const int nn = impl_->ngram->propose(ctx, nc, max_l, nb, opts_.ngram_min_count);
+            if (nn > ln) { ln = nn; for (int i = 0; i < nn; ++i) lbuf[i] = nb[i]; }
+        }
         if (ln >= min_accept_len && saved_pos + 1 + ln < opts_.max_ctx) {
             draft_ids.reserve((size_t)ln);
             for (int i = 0; i < ln; ++i) draft_ids.push_back((int)lbuf[i]);
@@ -7513,7 +7645,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     }
 
     if (used_lookup) {
-        impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
+        if (impl_->suffix_drafter) impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
         stats_.lookup_drafted += (uint64_t)draft_ids.size();
         stats_.lookup_accepted += (uint64_t)accepted;
         stats_.lookup_steps += 1;
